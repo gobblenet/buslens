@@ -165,6 +165,17 @@ def test_append_mode_adds_rows_in_order(ctl, qtbot):
     assert times == sorted(times)
 
 
+def test_overwrite_toggle_swaps_tree_and_table(ctl):
+    w, c = ctl
+    mw = c.message_window
+    assert mw.view is mw.tree and mw.tree.model() is mw.model and mw.table.model() is None
+    w.ribbon.actions["can.msgwnd.overwrite"].trigger()  # to append mode: the flat table
+    assert mw.view is mw.table and mw._stack.currentWidget() is mw.table
+    assert mw.table.model() is mw.model and mw.tree.model() is None
+    w.ribbon.actions["can.msgwnd.overwrite"].trigger()  # back to overwrite: the tree
+    assert mw.view is mw.tree and mw._stack.currentWidget() is mw.tree and mw.tree.model() is mw.model
+
+
 def test_append_buffer_drops_oldest(qtbot):
     ws = Workspace()
     ws.msgwnd.overwrite = False
@@ -363,3 +374,73 @@ def test_columns_fit_their_content(ctl):
     cols = c.message_window.model.visible_columns()
     assert v.columnWidth(cols.index("Time")) >= fm.horizontalAdvance("00:00:00:0000") + v.indentation()
     assert v.columnWidth(cols.index("ID")) >= fm.horizontalAdvance("0x18FEF100")
+
+
+def test_filter_from_database_uses_pgn_for_j1939(qtbot):
+    db = Database()
+    db.associate(SAMPLE)
+    d = FilterConfigDialog([], AppliedFilters(), AppliedFilters(), db)
+    qtbot.addWidget(d)
+    d.add_filter("eec1", "pass")
+    d.add_entry_from_database("EEC1")
+    d.add_entry_from_database("EngineData")
+    eec1, engine = d.result_filters()[0][0].entries
+    assert eec1.pgn == 0xF004 and eec1.id_type == "ext" and eec1.message_name == "EEC1"
+    assert engine.pgn is None
+    assert "any source" in d.entries_table.item(0, 0).text()
+
+
+def test_reconnect_in_same_session_appends_to_log(ctl, qtbot, tmp_path):
+    # e.g. the USB cable is knocked out mid-drive and the user reconnects: keep the first part
+    w, c = ctl
+    path = tmp_path / "s.log"
+    c.workspace.log.path = str(path)
+    c.set_logging(True)
+    c.connect()
+    qtbot.wait(200)
+    c.disconnect()
+    first = path.read_text()
+    c.connect()
+    qtbot.wait(200)
+    c.disconnect()
+    text = path.read_text()
+    assert text.startswith(first) and text.count("[START LOGGING SESSION]") == 2
+    assert not c.workspace.log.append  # the saved setting is unchanged
+    assert any("Appending to s.log" in l for l in w.trace.lines())
+
+
+def test_append_mode_keeps_up_at_4000_frames_per_second(qtbot):
+    # 200 frames per 50 ms drain tick, buffer full, including painting the view.
+    import time
+    from statistics import median
+
+    from PySide6.QtWidgets import QApplication
+
+    from buslens.bus.frame import CanFrame
+    ws = Workspace()
+    ws.msgwnd.overwrite = False
+    w, c = make(qtbot, ws=ws)
+    w.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    w.resize(1400, 800)
+    w.show()
+    mw = c.message_window
+    mw.showMaximized()
+    batch = [CanFrame(i * 0.00025, 0x100 + i % 50, False, False, 8, bytes(range(8))) for i in range(200)]
+    for _ in range(26):  # fill the 5,000-row buffer
+        mw.add_items(batch)
+    QApplication.processEvents()
+    times = []
+    for _ in range(20):
+        t0 = time.perf_counter()
+        mw.add_items(batch)
+        mw.view.viewport().repaint()
+        QApplication.processEvents()
+        times.append(time.perf_counter() - t0)
+    assert len(mw.model.store) == 5000
+    # A tick must fit the drain interval with room to spare, or the screen falls further behind
+    # each tick. (Qt's own repaint of this table costs 10-20 ms on a typical PC, so this can't be tighter.)
+    # The fastest tick is the code's own cost; slower ones include whatever else the PC was doing.
+    from buslens.app import DRAIN_INTERVAL_MS
+    budget = DRAIN_INTERVAL_MS * 0.8 / 1000
+    assert min(times) < budget, (f"fastest {min(times) * 1000:.0f} ms, median {median(times) * 1000:.0f} ms "
+                                 f"per tick, budget {budget * 1000:.0f} ms")

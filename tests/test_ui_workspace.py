@@ -151,3 +151,24 @@ def test_create_main_window_without_last_workspace(qtbot, tmp_path):
     qtbot.addWidget(w)
     assert c.workspace_path is None and w.windowTitle() == "BusLens - Untitled"
     assert not os.path.exists(gone)
+
+
+def test_startup_survives_a_damaged_last_workspace(qtbot, tmp_path):
+    import json
+    path = tmp_path / "w.json"
+    path.write_text(json.dumps({"msgwnd": {"overwrite": False, "buffer_size": -1}}))
+    w, c = create_main_window(AppSettings(last_workspace=str(path)), {"simulation": SimulationDriver()})
+    qtbot.addWidget(w)
+    assert c.workspace.msgwnd.buffer_size == 100
+
+
+def test_startup_falls_back_to_defaults_if_opening_fails(qtbot, tmp_path, monkeypatch):
+    path = str(tmp_path / "w.json")
+    save_workspace(Workspace(), path)
+
+    def boom(self, p):
+        raise RuntimeError("unexpected")
+    monkeypatch.setattr(AppController, "open_workspace", boom)
+    w, c = create_main_window(AppSettings(last_workspace=path), {"simulation": SimulationDriver()})
+    qtbot.addWidget(w)
+    assert c.workspace_path is None and any("Couldn't open workspace w.json" in l for l in w.trace.lines())

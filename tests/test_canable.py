@@ -106,3 +106,44 @@ def test_close_sends_C():
     drv.open(dev, 500_000, listen_only=True)
     drv.close()
     assert fake.commands[-1] == "C" and fake.closed and not drv.is_open
+
+
+# --- review fixes ----------------------------------------------------------------
+def test_unconfirmed_listen_only_is_refused_and_channel_closed():
+    # After MF every command must answer '#'. A bare CR to OS is not proof of silent mode.
+    fake, drv, dev = make("v25", bare={"OS"})
+    with pytest.raises(DriverError, match="confirm"):
+        drv.open(dev, 500_000, listen_only=True)
+    assert not drv.is_open and fake.closed and fake.commands[-1] == "C"
+
+
+def test_rejected_listen_only_stays_offline():
+    fake, drv, dev = make("v25", reject={"OS": "6"})
+    with pytest.raises(DriverError):
+        drv.open(dev, 500_000, listen_only=True)
+    assert not drv.is_open and fake.closed and "O" not in fake.commands and "ON" not in fake.commands
+
+
+@pytest.mark.parametrize("rate", [None, 123_456])
+def test_bad_bitrate_is_a_driver_error_and_closes_port(rate):
+    fake, drv, dev = make("v25")
+    with pytest.raises(DriverError, match="isn't supported"):
+        drv.open(dev, rate, listen_only=True)
+    assert fake.closed and not drv.is_open
+
+
+def test_unexpected_error_during_open_closes_port(monkeypatch):
+    fake, drv, dev = make("v25")
+    monkeypatch.setattr("buslens.bus.slcan.bitrate_command", lambda *a: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        drv.open(dev, 500_000, listen_only=True)
+    assert fake.closed and not drv.is_open
+
+
+def test_read_does_not_reconfigure_port_each_time():
+    fake, drv, dev = make("v25")
+    drv.open(dev, 500_000, listen_only=True)
+    before = fake.timeout_sets
+    for _ in range(20):
+        drv.read(0.05)
+    assert fake.timeout_sets - before <= 1

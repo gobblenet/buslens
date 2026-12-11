@@ -12,12 +12,15 @@ _LEGACY_KNOWN = {f"S{c}" for c in "012345678"} | {"O"}
 
 
 class FakeCanable:
-    def __init__(self, firmware: Literal["v25", "legacy"], reject: dict[str, str] | None = None):
+    def __init__(self, firmware: Literal["v25", "legacy"], reject: dict[str, str] | None = None,
+                 bare: set[str] | None = None):
         self.firmware = firmware
         self.reject = reject or {}
+        self.bare = bare or set()  # commands answered with a plain "\r" even after MF
         self.commands: list[str] = []
         self.closed = True
-        self.timeout: float | None = None
+        self._timeout: float | None = None
+        self.timeout_sets = 0  # pyserial reconfigures the USB port on every timeout assignment
         self._advanced = False
         self._pending = ""
         self._rx = bytearray()
@@ -37,6 +40,15 @@ class FakeCanable:
         self._unplugged = True
 
     # --- SerialLike ------------------------------------------------------
+    @property
+    def timeout(self) -> float | None:
+        return self._timeout
+
+    @timeout.setter
+    def timeout(self, value: float | None) -> None:
+        self.timeout_sets += 1
+        self._timeout = value
+
     @property
     def in_waiting(self) -> int:
         self._check()
@@ -75,6 +87,8 @@ class FakeCanable:
     def _reply(self, cmd: str) -> str:
         if cmd in self.reject:
             return f"#{self.reject[cmd]}\r"
+        if cmd in self.bare:
+            return "\r"
         if cmd == "C":
             self._advanced = False
             return ""

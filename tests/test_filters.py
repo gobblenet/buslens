@@ -75,3 +75,16 @@ def test_entry_msg_type_direction_channel():
 ])
 def test_dict_round_trip(obj):
     assert from_dict(type(obj), to_dict(obj)) == obj
+
+
+def test_pgn_entry_matches_any_source_address():
+    from buslens.filters.model import FilterEntry, from_dict, to_dict
+    dm1 = FilterEntry(0x18FECA00, 0x18FECA00, "ext", message_name="DM1", pgn=0xFECA)
+    from_tcm = CanFrame(0, 0x18FECA03, True, False, 8, bytes(8))
+    from_abs = CanFrame(0, 0x18FECA0B, True, False, 8, bytes(8))
+    other = CanFrame(0, 0x18FEF100, True, False, 8, bytes(8))
+    std = CanFrame(0, 0x0CA, False, False, 8, bytes(8))
+    assert dm1.matches(from_tcm) and dm1.matches(from_abs)
+    assert not dm1.matches(other) and not dm1.matches(std)
+    assert from_dict(FilterEntry, to_dict(dm1)) == dm1
+    assert from_dict(FilterEntry, {"id_from": 1, "id_to": 2}).pgn is None  # older workspaces

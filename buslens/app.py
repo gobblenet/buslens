@@ -1,5 +1,6 @@
 """AppController: the state and behaviour behind the main window."""
 
+import dataclasses
 import os
 import queue
 from datetime import datetime
@@ -63,6 +64,7 @@ class AppController(QObject):
         self.current_device: DeviceInfo | None = None
         self._now = now
         self._saved: str | None = None  # snapshot of the workspace as last opened or saved
+        self._written_logs: set[str] = set()  # log files this app session has written
         self._app_settings = load_app_settings()
         self._queue: queue.SimpleQueue = queue.SimpleQueue()
         self._reader: BusReader | None = None
@@ -155,7 +157,11 @@ class AppController(QObject):
         ws = self.workspace
         try:
             driver.open(device, ws.bitrate, ws.listen_only)
-        except DriverError as e:
+        except Exception as e:  # noqa: BLE001 - any failure must leave the port closed and the UI offline
+            try:
+                driver.close()
+            except Exception:  # noqa: BLE001
+                pass
             self.window.trace.append(f"Connect failed: {e}")
             action.setChecked(False)
             QMessageBox.warning(self.window, "Connect", str(e))
@@ -219,6 +225,12 @@ class AppController(QObject):
         if driver is None or device is None:
             message = NO_CANABLE_SELECTED if self.workspace.driver == "canable" \
                 else f"No device for driver '{self.workspace.driver}'"
+            self.window.trace.append(message)
+            QMessageBox.information(self.window, "Channel Configuration", message)
+            return
+        if not device.bitrates:
+            message = (f"{device.port} is {device.firmware}. Close any other program using it, "
+                       "then choose it again under Driver Selection.")
             self.window.trace.append(message)
             QMessageBox.information(self.window, "Channel Configuration", message)
             return
@@ -400,13 +412,20 @@ class AppController(QObject):
         ws = self.workspace
         header = LogHeaderInfo(ws.log.hex_mode, ws.log.time_mode,
                                [(1, self._driver.description, ws.bitrate)], self.database.paths)
-        writer = LogWriter(ws.log, header, self._start_wall, ws.filters, self._log_failed.emit, now=self._now)
+        config = ws.log
+        key = os.path.normcase(os.path.abspath(config.path))
+        if not config.append and key in self._written_logs:
+            # Reconnecting (say after the cable was knocked out) must not wipe what this session logged.
+            config = dataclasses.replace(config, append=True)  # same filters object: edits still apply live
+            self.window.trace.append(f"Appending to {os.path.basename(config.path)} (already written this session)")
+        writer = LogWriter(config, header, self._start_wall, ws.filters, self._log_failed.emit, now=self._now)
         try:
             writer.start()
         except LogError as e:
             self.window.trace.append(str(e))
             self._logging_turned_off()
             return
+        self._written_logs.add(key)
         self._log_writer = writer
         if self._reader is not None:
             self._reader.set_log_sink(writer.submit)

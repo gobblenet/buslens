@@ -11,6 +11,7 @@ from buslens.logfile.writer import LogConfig
 from buslens.timefmt import TimeMode
 
 WORKSPACE_VERSION = 1
+BUFFER_RANGE = (100, 100_000)
 MAX_RECENT = 5
 DEFAULT_COLUMNS = ["Time", "Tx/Rx", "Channel", "Msg Type", "ID", "Message", "DLC", "Data Byte(s)", "Count", "Period"]
 
@@ -107,17 +108,31 @@ def _log(v: Any) -> LogConfig:
     )
 
 
+def _positive_int(v: Any) -> int:
+    v = _int(v)
+    if v <= 0:
+        raise ValueError(v)
+    return v
+
+
 def _msgwnd(v: Any) -> MessageWindowSettings:
     if not isinstance(v, dict):
         raise TypeError
     d = MessageWindowSettings()
+    low, high = BUFFER_RANGE
+    # Repair what a hand-edited or damaged file could get wrong, so the window always works.
+    columns = list(dict.fromkeys(c for c in _str_list(v.get("columns", d.columns)) if c in DEFAULT_COLUMNS))
+    columns = columns or list(d.columns)
+    hidden = [c for c in _str_list(v.get("hidden_columns", d.hidden_columns)) if c in columns]
+    if len(hidden) == len(columns):
+        hidden = list(d.hidden_columns)
     return MessageWindowSettings(
         overwrite=_bool(v.get("overwrite", d.overwrite)),
         interpret=_bool(v.get("interpret", d.interpret)),
         time_mode=TimeMode(v.get("time_mode", d.time_mode.value)),
-        buffer_size=_int(v.get("buffer_size", d.buffer_size)),
-        columns=_str_list(v.get("columns", d.columns)),
-        hidden_columns=_str_list(v.get("hidden_columns", d.hidden_columns)),
+        buffer_size=min(max(_int(v.get("buffer_size", d.buffer_size)), low), high),
+        columns=columns,
+        hidden_columns=hidden,
         colors=_str_dict(v.get("colors", d.colors)),
     )
 
@@ -125,7 +140,7 @@ def _msgwnd(v: Any) -> MessageWindowSettings:
 _FIELDS: dict[str, Callable[[Any], Any]] = {
     "driver": _str,
     "device_serial": _str,
-    "bitrate": _int,
+    "bitrate": _positive_int,
     "listen_only": _bool,
     "databases": _str_list,
     "filters": _filters,

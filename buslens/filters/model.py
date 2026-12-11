@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Literal, TypeVar
 
 from buslens.bus.frame import CanFrame, Direction
+from buslens.j1939 import pgn_of
 
 IdType = Literal["std", "ext", "all"]
 MsgType = Literal["data", "rtr", "all"]
@@ -23,9 +24,13 @@ class FilterEntry:
     direction: DirectionName = "all"
     channel: int | None = None  # None = all channels
     message_name: str | None = None  # set when picked from a DBC
+    pgn: int | None = None  # J1939 DBC message: match its PGN from any source address
 
     def matches(self, frame: CanFrame) -> bool:
-        if not self.id_from <= frame.arbitration_id <= self.id_to:
+        if self.pgn is not None:
+            if not frame.is_extended or pgn_of(frame.arbitration_id) != self.pgn:
+                return False
+        elif not self.id_from <= frame.arbitration_id <= self.id_to:
             return False
         if self.id_type != "all" and (self.id_type == "ext") != frame.is_extended:
             return False
@@ -80,6 +85,7 @@ def from_dict(cls: type[T], data: dict) -> T:
         return NamedFilter(str(data["name"]), data["filter_type"], entries, bool(data.get("enabled", True)))
     if cls is AppliedFilters:
         return AppliedFilters([str(n) for n in data.get("filter_names", [])], bool(data.get("enabled", False)))
+    pgn = data.get("pgn")
     return FilterEntry(int(data["id_from"]), int(data["id_to"]), data.get("id_type", "all"),
                        data.get("msg_type", "all"), data.get("direction", "all"),
-                       data.get("channel"), data.get("message_name"))
+                       data.get("channel"), data.get("message_name"), None if pgn is None else int(pgn))

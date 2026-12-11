@@ -8,6 +8,15 @@ from cantools.database.can import Database as CanDatabase
 from cantools.database.can import Message
 
 from buslens.bus.frame import CanFrame
+from buslens.j1939 import pgn_of  # noqa: F401 - re-exported for callers of buslens.db.database
+
+
+def format_physical(value: int | float) -> str:
+    """Up to 10 significant digits, no exponent for ordinary vehicle values (odometers, hours, totals)."""
+    if isinstance(value, float) and value.is_integer() and abs(value) < 1e15:
+        return str(int(value))
+    text = f"{value:.10g}"
+    return text if "e" not in text else f"{value:.10f}".rstrip("0").rstrip(".")
 
 
 @dataclass(frozen=True)
@@ -20,20 +29,12 @@ class SignalValue:
 
     @property
     def display(self) -> str:
-        value = self.text if self.text is not None else f"{self.physical:g}"
+        value = self.text if self.text is not None else format_physical(self.physical)
         return f"{value} {self.unit}" if self.unit else value
 
 
 class DatabaseError(Exception):
     pass
-
-
-def pgn_of(frame_id: int) -> int:
-    """J1939 parameter group number of a 29-bit ID (PDU1 drops the destination)."""
-    pgn = (frame_id >> 8) & 0x3FFFF
-    if ((pgn >> 8) & 0xFF) < 240:
-        pgn &= 0x3FF00
-    return pgn
 
 
 def _id_text(frame_id: int, extended: bool) -> str:
@@ -73,6 +74,7 @@ class Database:
         self._loaded: list[tuple[str, CanDatabase]] = []
         self._exact: dict[tuple[int, bool], Message] = {}
         self._by_pgn: dict[int, Message] = {}
+        self._j1939: set[int] = set()  # id() of every message marked J1939
 
     @property
     def paths(self) -> list[str]:
@@ -111,6 +113,10 @@ class Database:
             message = self._by_pgn.get(pgn_of(frame_id))
         return message
 
+    def pgn_for(self, message: Message) -> int | None:
+        """The PGN of a DBC message marked J1939, else None."""
+        return pgn_of(message.frame_id) if id(message) in self._j1939 else None
+
     def message_name(self, frame: CanFrame) -> str:
         message = self.lookup(frame.arbitration_id, frame.is_extended)
         return message.name if message is not None else ""
@@ -138,8 +144,10 @@ class Database:
     def _rebuild(self) -> None:
         self._exact.clear()
         self._by_pgn.clear()
+        self._j1939.clear()
         for _, db in self._loaded:
             for message in db.messages:
                 self._exact.setdefault((message.frame_id, message.is_extended_frame), message)
                 if _is_j1939(db, message):
+                    self._j1939.add(id(message))
                     self._by_pgn.setdefault(pgn_of(message.frame_id), message)

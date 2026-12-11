@@ -96,20 +96,22 @@ class CanableDriver(Driver):
                 raise ListenOnlyUnavailable(LISTEN_ONLY_REFUSED)
             try:
                 rate_cmd = slcan.bitrate_command(bitrate, fw)
-            except ValueError:
-                raise DriverError(f"{format_bitrate(bitrate)} isn't supported by this CANable's firmware")
+            except (ValueError, TypeError, KeyError):
+                rate = format_bitrate(bitrate) if isinstance(bitrate, int) else repr(bitrate)
+                raise DriverError(f"{rate} isn't supported by this CANable's firmware") from None
             _command(port, rate_cmd)
             if fw.is_v25:
                 _command(port, "MF")
-                _command(port, "ME")
-                _command(port, "OS" if listen_only else "ON")
+                # From here the firmware answers '#'; anything else means the mode wasn't confirmed.
+                _command(port, "ME", confirm=True)
+                _command(port, "OS" if listen_only else "ON", confirm=True)
             else:
                 _command(port, "O")
         except OSError as e:
-            _close_quietly(port)
+            _abandon(port)
             raise DriverError(f"CANable disconnected: {e}") from e
-        except DriverError:
-            _close_quietly(port)
+        except BaseException:
+            _abandon(port)  # never leave the port (or the CAN channel) open behind a failed connect
             raise
         self._port = port
         self._port_name = device.port
@@ -122,7 +124,8 @@ class CanableDriver(Driver):
         if not self._open or self._port is None:
             return []
         try:
-            self._port.timeout = timeout
+            if self._port.timeout != timeout:  # pyserial reconfigures the USB port on every assignment
+                self._port.timeout = timeout
             data = self._port.read(max(1, self._port.in_waiting))
         except OSError as e:
             self._open = False
@@ -175,8 +178,11 @@ class CanableDriver(Driver):
         return slcan.parse_version(_command(port, "V"))
 
 
-def _command(port: SerialLike, cmd: str) -> str:
-    """Send one command and wait for its feedback. Returns the reply text."""
+def _command(port: SerialLike, cmd: str, confirm: bool = False) -> str:
+    """Send one command and wait for its feedback. Returns the reply text.
+
+    With confirm, only the advanced-feedback acknowledgement '#' counts as success.
+    """
     port.write(cmd.encode("ascii") + b"\r")
     reply = ""
     deadline = time.monotonic() + COMMAND_TIMEOUT
@@ -194,8 +200,19 @@ def _command(port: SerialLike, cmd: str) -> str:
                 code = text[1]
                 meaning = slcan.FEEDBACK_ERRORS.get(code, f"error {code}")
                 raise DriverError(f"CANable rejected '{cmd}': {meaning}")
+            if confirm and text != "#":
+                raise DriverError(f"CANable didn't confirm '{cmd}'")
             return text
     raise DriverError(f"CANable didn't answer '{cmd}'")
+
+
+def _abandon(port: SerialLike) -> None:
+    """Best effort: take the CAN channel off the bus, then release the port."""
+    try:
+        port.write(b"C\r")
+    except OSError:
+        pass
+    _close_quietly(port)
 
 
 def _close_quietly(port: SerialLike) -> None:

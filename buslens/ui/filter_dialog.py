@@ -191,7 +191,8 @@ class FilterConfigDialog(QDialog):
         if message is None:
             return False
         id_type = "ext" if message.is_extended_frame else "std"
-        return self.add_entry(FilterEntry(message.frame_id, message.frame_id, id_type, message_name=message.name))
+        return self.add_entry(FilterEntry(message.frame_id, message.frame_id, id_type, message_name=message.name,
+                                          pgn=self._db.pgn_for(message)))
 
     def remove_entry(self, row: int) -> None:
         f = self._current_filter()
@@ -255,7 +256,7 @@ class FilterConfigDialog(QDialog):
         entries = self._rows[row].filter.entries if 0 <= row < len(self._rows) else []
         for i, entry in enumerate(entries):
             self.entries_table.insertRow(i)
-            message = QTableWidgetItem(entry.message_name or "")
+            message = QTableWidgetItem(self._message_text(entry))
             message.setFlags(message.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self.entries_table.setItem(i, E_MESSAGE, message)
             self.entries_table.setItem(i, E_FROM, QTableWidgetItem(f"0x{entry.id_from:X}"))
@@ -280,12 +281,19 @@ class FilterConfigDialog(QDialog):
                 entry.id_to = value
                 entry.id_from = min(entry.id_from, value)
             entry.message_name = None  # an edited range is no longer the DBC message
+            entry.pgn = None
         row = item.row()
         self._loading = True  # update this row in place: rebuilding would delete the sender
-        self.entries_table.item(row, E_MESSAGE).setText(entry.message_name or "")
+        self.entries_table.item(row, E_MESSAGE).setText(self._message_text(entry))
         self.entries_table.item(row, E_FROM).setText(f"0x{entry.id_from:X}")
         self.entries_table.item(row, E_TO).setText(f"0x{entry.id_to:X}")
         self._loading = False
+
+    @staticmethod
+    def _message_text(entry: FilterEntry) -> str:
+        if entry.pgn is not None:
+            return f"{entry.message_name or ''} (PGN 0x{entry.pgn:04X}, any source)".strip()
+        return entry.message_name or ""
 
     def _add_from_database_clicked(self) -> None:
         if self._current_filter() is None:

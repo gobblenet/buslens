@@ -94,3 +94,10 @@ def test_latin1_dbc_loads(tmp_path):
     p = tmp_path / "l1.dbc"
     p.write_bytes(SAMPLE_BYTES + b'\nCM_ BO_ 291 "Drehzahl \xe9";\n')
     assert Database().associate(str(p)) == []
+
+
+def test_large_and_scaled_values_display_exactly():
+    from buslens.db.database import SignalValue, format_physical
+    assert SignalValue("Odometer", 0, 845123.625, "km", None).display == "845123.625 km"
+    assert SignalValue("EngineHours", 0, 1234567.0, "h", None).display == "1234567 h"
+    assert format_physical(0.1 * 3) == "0.3" and format_physical(-40) == "-40"

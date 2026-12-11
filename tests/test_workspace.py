@@ -76,3 +76,24 @@ def test_app_settings_missing_or_corrupt(tmp_path):
     assert load_app_settings(tmp_path / "none.json") == AppSettings()
     (tmp_path / "bad.json").write_text("[")
     assert load_app_settings(tmp_path / "bad.json") == AppSettings()
+
+
+def test_out_of_range_message_window_settings_are_repaired(tmp_path):
+    import json
+    from buslens.workspace import DEFAULT_COLUMNS, load_workspace
+    p = tmp_path / "w.json"
+    p.write_text(json.dumps({"msgwnd": {"overwrite": False, "buffer_size": -1, "columns": [],
+                                        "hidden_columns": list(DEFAULT_COLUMNS)}, "bitrate": -5}))
+    ws, warnings = load_workspace(str(p))
+    assert ws.msgwnd.buffer_size == 100 and not ws.msgwnd.overwrite
+    assert ws.msgwnd.columns == DEFAULT_COLUMNS and ws.msgwnd.hidden_columns == ["Count", "Period"]
+    assert ws.bitrate == 500_000 and any("bitrate" in w for w in warnings)
+
+
+def test_unknown_columns_are_dropped(tmp_path):
+    import json
+    from buslens.workspace import load_workspace
+    p = tmp_path / "w.json"
+    p.write_text(json.dumps({"msgwnd": {"columns": ["ID", "Bogus", "ID", "Time"], "buffer_size": 10**9}}))
+    ws, _ = load_workspace(str(p))
+    assert ws.msgwnd.columns == ["ID", "Time"] and ws.msgwnd.buffer_size == 100_000

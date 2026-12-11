@@ -1,3 +1,4 @@
+import pytest
 from PySide6.QtWidgets import QDialog
 
 from buslens.app import AppController
@@ -227,3 +228,64 @@ def test_hardware_actions_disabled_while_connected(qtbot):
     assert not a["can.driver_selection"].isEnabled() and not a["can.channel_config"].isEnabled()
     c.disconnect()
     assert a["can.driver_selection"].isEnabled() and a["can.channel_config"].isEnabled()
+
+
+# --- review fixes: adapters that are in use or not responding ------------------------
+def busy_dev(port="COM21"):
+    return DeviceInfo("canable", port, "SER", "unavailable (port in use)", ())
+
+
+def test_device_dialog_does_not_offer_unusable_adapters(qtbot):
+    d = DeviceDialog([busy_dev()])
+    qtbot.addWidget(d)
+    assert d.selected() is None and not d._ok.isEnabled()
+    d2 = DeviceDialog([busy_dev("COM21"), canable_dev("COM22", "B")])
+    qtbot.addWidget(d2)
+    d2.table.selectRow(0)
+    assert d2.selected() is None
+    d2.table.selectRow(1)
+    assert d2.selected().port == "COM22"
+
+
+def test_channel_config_dialog_bitrate_is_never_none(qtbot):
+    drv = SimulationDriver()
+    d = ChannelConfigDialog(drv, busy_dev(), 250_000, True, connected=False)
+    qtbot.addWidget(d)
+    assert d.bitrate() == 250_000 and not d.detect_button.isEnabled()
+
+
+def test_channel_config_refuses_unusable_adapter(qtbot, monkeypatch):
+    fake = FakeCanable("v25")
+    drv = CanableDriver(port_factory=fake.open, port_lister=lambda: [("COM21", "SER")])
+    w, c = make_controller(qtbot, {"canable": drv}, Workspace(driver="canable", device_serial="SER"))
+    c.current_device = busy_dev()
+    shown = []
+    monkeypatch.setattr("buslens.app.QMessageBox.information", lambda *a: shown.append(a[2]))
+    monkeypatch.setattr(ChannelConfigDialog, "exec", lambda self: pytest.fail("dialog opened"))
+    c.open_channel_config()
+    assert shown and "in use" in shown[0] and c.workspace.bitrate == 500_000
+
+
+class ExplodingDriver(SimulationDriver):
+    def __init__(self):
+        super().__init__()
+        self.closed_calls = 0
+
+    def open(self, device, bitrate, listen_only):
+        super().open(device, bitrate, listen_only)
+        raise TypeError("unexpected")
+
+    def close(self):
+        self.closed_calls += 1
+        super().close()
+
+
+def test_connect_survives_unexpected_driver_failure(qtbot, monkeypatch):
+    drv = ExplodingDriver()
+    w, c = make_controller(qtbot, {"simulation": drv})
+    monkeypatch.setattr("buslens.app.QMessageBox.warning", lambda *a: None)
+    assert not c.connect()
+    assert drv.closed_calls >= 1 and not drv.is_open and not c.is_connected
+    assert not w.ribbon.actions["can.connect"].isChecked()
+    assert any("Connect failed" in l and "unexpected" in l for l in w.trace.lines())
+    assert w.ribbon.actions["can.driver_selection"].isEnabled()

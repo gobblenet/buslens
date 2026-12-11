@@ -105,3 +105,20 @@ def test_fd_note_once_per_session():
     items = drain(q)
     notes = [i for i in items if isinstance(i, TraceNote)]
     assert notes == [TraceNote("CAN FD frames seen on the bus; BusLens shows classic CAN only.")]
+
+
+class BrokenDriver(FdOnlyDriver):
+    def read(self, timeout):
+        raise ValueError("parser bug")
+
+
+def test_unexpected_error_stops_reader_with_reason():
+    drv = BrokenDriver()
+    q = queue.SimpleQueue()
+    r = BusReader(drv, q)
+    r.start()
+    deadline = time.monotonic() + 2
+    while r.running and time.monotonic() < deadline:
+        time.sleep(0.01)
+    stopped = [i for i in drain(q) if isinstance(i, ReaderStopped)]
+    assert stopped and "parser bug" in stopped[0].reason and not drv.is_open

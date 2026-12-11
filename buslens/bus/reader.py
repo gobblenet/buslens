@@ -69,10 +69,14 @@ class BusReader:
         while not self._stop.is_set():
             try:
                 items = self._driver.read(READ_TIMEOUT)
-            except DriverError as e:
+            except Exception as e:  # noqa: BLE001 - any failure must stop visibly, never kill the thread silently
                 self._failed = True
-                self._driver.close()
-                self._queue.put(ReaderStopped(str(e)))
+                try:
+                    self._driver.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                reason = str(e) if isinstance(e, DriverError) else f"reader error: {type(e).__name__}: {e}"
+                self._queue.put(ReaderStopped(reason))
                 return
             with self._sink_lock:
                 sink = self._log_sink

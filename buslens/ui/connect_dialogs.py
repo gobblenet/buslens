@@ -2,7 +2,7 @@
 
 import threading
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -55,7 +55,10 @@ class DeviceDialog(QDialog):
         self.table.horizontalHeader().setStretchLastSection(True)
         for row, dev in enumerate(self._devices):
             for col, text in enumerate((dev.port, dev.firmware, dev.serial_number)):
-                self.table.setItem(row, col, QTableWidgetItem(text))
+                item = QTableWidgetItem(text)
+                if not dev.bitrates:  # in use by another program, or not answering: can't be used
+                    item.setFlags(Qt.ItemFlag.NoItemFlags)
+                self.table.setItem(row, col, item)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -65,15 +68,19 @@ class DeviceDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("CANable adapters found:"))
         layout.addWidget(self.table)
+        if any(not dev.bitrates for dev in self._devices):
+            layout.addWidget(QLabel("Greyed-out adapters are in use by another program or not responding.\n"
+                                    "Close the other program, then open Driver Selection again."))
         layout.addWidget(buttons)
-        self.resize(520, 220)
-        if len(self._devices) == 1:
+        self.resize(520, 240)
+        if len(self._devices) == 1 and self._devices[0].bitrates:
             self.table.selectRow(0)
         self._update_ok()
 
     def selected(self) -> DeviceInfo | None:
         rows = self.table.selectionModel().selectedRows()
-        return self._devices[rows[0].row()] if rows else None
+        device = self._devices[rows[0].row()] if rows else None
+        return device if device is not None and device.bitrates else None
 
     def _update_ok(self) -> None:
         self._ok.setEnabled(self.selected() is not None)
@@ -97,6 +104,7 @@ class ChannelConfigDialog(QDialog):
         self._cancel = threading.Event()
         self._result: tuple[int | None, str | None] | None = None
         self._summary = ""
+        self._initial_bitrate = bitrate
 
         self.bitrate_combo = QComboBox(self)
         for rate in self._ordered_rates(device.bitrates):
@@ -121,6 +129,8 @@ class ChannelConfigDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout = QVBoxLayout(self)
         layout.addLayout(form)
+        if not device.bitrates:
+            self.detect_button.setEnabled(False)
         if connected:
             layout.addWidget(QLabel("Disconnect to change these settings.", self))
             for widget in (self.bitrate_combo, self.listen_only_box, self.detect_button):
@@ -140,7 +150,8 @@ class ChannelConfigDialog(QDialog):
         return top + sorted(supported - set(top), reverse=True)
 
     def bitrate(self) -> int:
-        return self.bitrate_combo.currentData()
+        rate = self.bitrate_combo.currentData()
+        return rate if rate is not None else self._initial_bitrate
 
     def bitrate_values(self) -> list[int]:
         return [self.bitrate_combo.itemData(i) for i in range(self.bitrate_combo.count())]

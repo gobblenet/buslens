@@ -22,6 +22,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSpinBox,
+    QStackedWidget,
+    QTableView,
     QTableWidget,
     QTableWidgetItem,
     QTreeView,
@@ -30,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from buslens.bus.frame import BusErrorEvent, CanFrame
-from buslens.db.database import Database
+from buslens.db.database import Database, format_physical
 from buslens.display.message_store import BatchResult, Item, MessageStore
 from buslens.logfile.format import format_data, format_id
 from buslens.timefmt import format_time
@@ -152,11 +154,20 @@ class MessageTableModel(QAbstractItemModel):
 
     # --- Qt model API -----------------------------------------------------------
     def index(self, row: int, column: int, parent: QModelIndex = QModelIndex()) -> QModelIndex:
+        if not parent.isValid():  # hot path: avoid hasIndex(), which calls back into rowCount()
+            if 0 <= row < self._count and 0 <= column < len(self._columns):
+                return self.createIndex(row, column, TOP)
+            return QModelIndex()
         if not self.hasIndex(row, column, parent):
             return QModelIndex()
-        if not parent.isValid():
-            return self.createIndex(row, column, TOP)
         return self.createIndex(row, column, parent.row() + 1)
+
+    def hasChildren(self, parent: QModelIndex = QModelIndex()) -> bool:
+        if not parent.isValid():
+            return self._count > 0
+        if parent.internalId() != TOP or parent.column() != 0 or not self.children_shown():
+            return False
+        return bool(self._lines(parent.row()))
 
     def parent(self, index: QModelIndex) -> QModelIndex:  # noqa: D401 - Qt signature
         if not index.isValid() or index.internalId() == TOP:
@@ -179,6 +190,8 @@ class MessageTableModel(QAbstractItemModel):
         return None
 
     def data(self, index: QModelIndex, role: int = _DISPLAY):
+        if role != _DISPLAY and role != _FOREGROUND:  # hot path: the delegate asks for ~9 roles per cell
+            return None
         if not index.isValid():
             return None
         if index.internalId() != TOP:
@@ -187,7 +200,7 @@ class MessageTableModel(QAbstractItemModel):
                 return lines[index.row()] if index.row() < len(lines) else None
             return None
         row = index.row()
-        if row >= len(self.store) or index.column() >= len(self._columns):
+        if row >= self._count or index.column() >= len(self._columns):
             return None
         if role == _DISPLAY:
             return self.cell_text(row, self._columns[index.column()])
@@ -261,7 +274,7 @@ class InterpretationWindow(QMdiSubWindow):
         values = self.db.decode(frame) or []
         self.table.setRowCount(len(values))
         for r, s in enumerate(values):
-            physical = s.text if s.text is not None else f"{s.physical:g}"
+            physical = s.text if s.text is not None else format_physical(s.physical)
             for c, text in enumerate((s.name, str(s.raw), physical, s.unit)):
                 cell = self.table.item(r, c)
                 if cell is None:
@@ -282,23 +295,41 @@ class MessageWindow(QMdiSubWindow):
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)  # closing hides; the ribbon reopens it
         store = MessageStore(settings.overwrite, settings.buffer_size)
         self.model = MessageTableModel(store, db, settings, hex_mode, start_wall)
-        self.view = QTreeView()
-        self.view.setModel(self.model)
-        self.view.setUniformRowHeights(True)
-        self.view.setAlternatingRowColors(True)
-        self.view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.view.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
-        self.view.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self.view.doubleClicked.connect(self._on_double_click)
-        self.setWidget(self.view)
+        font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        # Overwrite mode: a tree, so Interpret can show signal rows under each message.
+        self.tree = QTreeView()
+        self.tree.setUniformRowHeights(True)
+        # Append mode: a flat table. A tree re-lays out every row on each insert, too slow at 4,000 frames/s.
+        self.table = QTableView()
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.table.verticalHeader().setDefaultSectionSize(self.table.fontMetrics().height() + 4)
+        self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        for view in (self.tree, self.table):
+            view.setFont(font)
+            view.setAlternatingRowColors(True)
+            view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+            view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            view.doubleClicked.connect(self._on_double_click)
+        self.tree.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self._stack = QStackedWidget()
+        self._stack.addWidget(self.tree)
+        self._stack.addWidget(self.table)
+        self.setWidget(self._stack)
         self.resize(900, 420)
+        self._use_view_for_mode()
         self._interpretations: list[InterpretationWindow] = []
         self._stick_to_bottom = True
         self.model.rowsAboutToBeInserted.connect(self._remember_scroll)
         self.model.rowsInserted.connect(self._on_rows_inserted)
         self.model.modelReset.connect(self._on_reset)
-        self._on_reset()
+
+    @property
+    def view(self) -> QTreeView | QTableView:
+        """The view showing the model: the tree in overwrite mode, the table in append mode."""
+        return self.tree if self.model.store.overwrite else self.table
 
     # --- data -----------------------------------------------------------------------
     def add_items(self, items: Sequence[Item]) -> None:
@@ -316,6 +347,7 @@ class MessageWindow(QMdiSubWindow):
 
     def set_overwrite(self, overwrite: bool) -> None:
         self.model.store.set_overwrite(overwrite)
+        self._use_view_for_mode()
         self.model.refresh()
 
     def set_buffer_size(self, n: int) -> None:
@@ -326,6 +358,7 @@ class MessageWindow(QMdiSubWindow):
         self.model.settings = settings
         if settings.overwrite != self.model.store.overwrite:
             self.model.store.set_overwrite(settings.overwrite)  # switching mode clears the window
+            self._use_view_for_mode()
         self.model.store.set_buffer_size(settings.buffer_size)
         self.model.refresh()
 
@@ -343,6 +376,16 @@ class MessageWindow(QMdiSubWindow):
         return win
 
     # --- view upkeep -----------------------------------------------------------------
+    def _use_view_for_mode(self) -> None:
+        """Attach the model only to the visible view, so the hidden one does no layout work."""
+        active, idle = (self.tree, self.table) if self.model.store.overwrite else (self.table, self.tree)
+        if idle.model() is not None:
+            idle.setModel(None)
+        if active.model() is not self.model:
+            active.setModel(self.model)
+        self._stack.setCurrentWidget(active)
+        self._on_reset()
+
     def _on_double_click(self, index: QModelIndex) -> None:
         row = index.row() if index.internalId() == TOP else index.internalId() - 1
         self.open_interpretation(row)
@@ -355,7 +398,7 @@ class MessageWindow(QMdiSubWindow):
     def _on_rows_inserted(self, parent: QModelIndex, first: int, last: int) -> None:
         if parent.isValid():
             for r in range(first, last + 1):
-                self.view.setFirstColumnSpanned(r, parent, True)
+                self.tree.setFirstColumnSpanned(r, parent, True)
             return
         if self.model.children_shown():
             for r in range(first, last + 1):
@@ -365,7 +408,7 @@ class MessageWindow(QMdiSubWindow):
 
     def _on_reset(self) -> None:
         shown = self.model.children_shown()
-        self.view.setRootIsDecorated(shown)
+        self.tree.setRootIsDecorated(shown)
         self._size_columns(shown)
         if shown:
             for r in range(self.model.rowCount()):
@@ -379,13 +422,13 @@ class MessageWindow(QMdiSubWindow):
                 continue
             width = max(fm.horizontalAdvance(sample), fm.horizontalAdvance(name)) + COLUMN_PADDING
             if i == 0 and indented:
-                width += self.view.indentation()
+                width += self.tree.indentation()
             self.view.setColumnWidth(i, width)
 
     def _expand(self, index: QModelIndex) -> None:
         for r in range(self.model.rowCount(index)):
-            self.view.setFirstColumnSpanned(r, index, True)
-        self.view.expand(index)
+            self.tree.setFirstColumnSpanned(r, index, True)
+        self.tree.expand(index)
 
 
 class MsgWndConfigDialog(QDialog):
