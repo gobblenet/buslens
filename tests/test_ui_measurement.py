@@ -353,3 +353,13 @@ def test_configure_keeps_rows_and_applies(ctl, qtbot, monkeypatch):
     w.ribbon.actions["can.msgwnd.configure"].trigger()
     assert "Count" in c.message_window.model.visible_columns() and len(m.store) == before
     assert c.message_window.model.settings is c.workspace.msgwnd
+
+
+def test_columns_fit_their_content(ctl):
+    w, c = ctl
+    w.ribbon.actions["can.msgwnd.interpret"].trigger()  # the tree indent eats into the Time column
+    v = c.message_window.view
+    fm = v.fontMetrics()
+    cols = c.message_window.model.visible_columns()
+    assert v.columnWidth(cols.index("Time")) >= fm.horizontalAdvance("00:00:00:0000") + v.indentation()
+    assert v.columnWidth(cols.index("ID")) >= fm.horizontalAdvance("0x18FEF100")

@@ -170,6 +170,13 @@ def _to_json(ws: Workspace) -> dict:
     }
 
 
+def workspace_snapshot(ws: Workspace) -> str:
+    """The saved content minus window geometry: equal snapshots mean nothing to save."""
+    data = _to_json(ws)
+    del data["geometry"]
+    return json.dumps(data, sort_keys=True)
+
+
 def save_workspace(ws: Workspace, path: str) -> None:
     Path(path).write_text(json.dumps(_to_json(ws), indent=2), encoding="utf-8")
 

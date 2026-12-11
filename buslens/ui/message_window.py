@@ -37,6 +37,12 @@ from buslens.timefmt import format_time
 from buslens.workspace import MessageWindowSettings
 
 TOP = 0  # internalId of a top-level row; a signal row carries its parent's row + 1
+# Widest typical content per column, used to size columns (Data Byte(s) stretches instead).
+COLUMN_SAMPLES = {
+    "Time": "00:00:00:0000", "Tx/Rx": "Tx/Rx", "Channel": "Channel", "Msg Type": "Msg Type",
+    "ID": "0x18FEF100", "Message": "EngineTemperature", "DLC": "DLC", "Count": "0000000", "Period": "00000.0 ms",
+}
+COLUMN_PADDING = 16
 ERROR_COLOR = QColor("#c00000")
 _DISPLAY = Qt.ItemDataRole.DisplayRole
 _FOREGROUND = Qt.ItemDataRole.ForegroundRole
@@ -360,9 +366,21 @@ class MessageWindow(QMdiSubWindow):
     def _on_reset(self) -> None:
         shown = self.model.children_shown()
         self.view.setRootIsDecorated(shown)
+        self._size_columns(shown)
         if shown:
             for r in range(self.model.rowCount()):
                 self._expand(self.model.index(r, 0))
+
+    def _size_columns(self, indented: bool) -> None:
+        fm = self.view.fontMetrics()
+        for i, name in enumerate(self.model.visible_columns()):
+            sample = COLUMN_SAMPLES.get(name)
+            if sample is None:
+                continue
+            width = max(fm.horizontalAdvance(sample), fm.horizontalAdvance(name)) + COLUMN_PADDING
+            if i == 0 and indented:
+                width += self.view.indentation()
+            self.view.setColumnWidth(i, width)
 
     def _expand(self, index: QModelIndex) -> None:
         for r in range(self.model.rowCount(index)):

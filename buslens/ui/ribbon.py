@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QStackedWidget,
     QStyle,
     QTabBar,
@@ -31,8 +32,16 @@ class ActionSpec:
     stage: int = 1
     checkable: bool = False
     group: str | None = None
+    menu: tuple = ()  # a split button's drop-down: ActionSpec, SubMenu or SEPARATOR items
 
 
+@dataclass(frozen=True)
+class SubMenu:
+    text: str
+    items: tuple
+
+
+SEPARATOR = None
 A = ActionSpec
 
 RIBBON_SPEC: list[tuple[str, list[tuple[str, list[ActionSpec]]]]] = [
@@ -46,23 +55,31 @@ RIBBON_SPEC: list[tuple[str, list[tuple[str, list[ActionSpec]]]]] = [
             A("can.db.associate", "Associate"),
             A("can.db.dissociate", "Dissociate"),
         ]),
+        # Same buttons and drop-downs as BUSMASTER's ribbon1.mfcribbon-ms.
         ("Measurement Windows", [
-            A("can.msgwnd.activate", "Message Window"),
-            A("can.msgwnd.configure", "Configure"),
-            A("can.msgwnd.clear", "Clear"),
-            A("can.msgwnd.time_system", "System Time", checkable=True, group="time"),
-            A("can.msgwnd.time_absolute", "Absolute Time", checkable=True, group="time"),
-            A("can.msgwnd.time_relative", "Relative Time", checkable=True, group="time"),
-            A("can.msgwnd.overwrite", "Overwrite", checkable=True),
-            A("can.msgwnd.interpret", "Interpret", checkable=True),
-            A("can.filters.configure", "Filters"),
-            A("can.msgwnd.enable_filters", "Enable Filters", checkable=True),
-            A("can.log.activate", "Logging", checkable=True),
-            A("can.log.configure", "Configure Logging"),
-            A("can.log.enable_filters", "Enable Log Filters", checkable=True),
-            A("can.signal_watch", "Signal Watch", stage=2),
-            A("can.signal_graph", "Signal Graph", stage=2),
             A("can.network_stats", "Network Statistics", stage=2),
+            A("can.signal_graph", "Signal Graph", stage=2),
+            A("can.filters.configure", "Filters"),
+            A("can.msgwnd.activate", "Message Window", menu=(
+                A("can.msgwnd.enable_filters", "Enable Filters", checkable=True),
+                SEPARATOR,
+                A("can.msgwnd.configure", "Configure"),
+                SEPARATOR,
+                A("can.msgwnd.clear", "Clear"),
+                SubMenu("Time Mode", (
+                    A("can.msgwnd.time_system", "System Time", checkable=True, group="time"),
+                    A("can.msgwnd.time_absolute", "Absolute Time", checkable=True, group="time"),
+                    A("can.msgwnd.time_relative", "Relative Time", checkable=True, group="time"),
+                )),
+                A("can.msgwnd.overwrite", "Overwrite", checkable=True),
+                A("can.msgwnd.interpret", "Interpret", checkable=True),
+            )),
+            A("can.signal_watch", "Signal Watch", stage=2),
+            A("can.log.activate", "Logging", checkable=True, menu=(
+                A("can.log.enable_filters", "Enable Filters", checkable=True),
+                SEPARATOR,
+                A("can.log.configure", "Configure"),
+            )),
         ]),
         ("Simulation Windows", [
             A("can.tx_window", "Transmit Window", stage=4),
@@ -123,12 +140,23 @@ _ICONS = {
 }
 
 
+def two_line_label(text: str, min_length: int = 10) -> str:
+    """Break a long button label at the space nearest its middle, as BUSMASTER's large buttons do."""
+    spaces = [i for i, ch in enumerate(text) if ch == " "]
+    if len(text) < min_length or not spaces:
+        return text
+    cut = min(spaces, key=lambda i: abs(i - len(text) / 2))
+    return text[:cut] + "\n" + text[cut + 1:]
+
+
 class Ribbon(QWidget):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.actions: dict[str, QAction] = {}
         self._groups: dict[str, QActionGroup] = {}
+        self._menus: dict[str, QMenu] = {}
         self._tabs = QTabBar(self)
+        self._tabs.setExpanding(False)  # compact, left-aligned tabs like BUSMASTER's ribbon
         self._pages = QStackedWidget(self)
         self._tabs.currentChanged.connect(self._pages.setCurrentIndex)
         layout = QVBoxLayout(self)
@@ -143,6 +171,10 @@ class Ribbon(QWidget):
 
     def tab_names(self) -> list[str]:
         return [self._tabs.tabText(i) for i in range(self._tabs.count())]
+
+    def menu_for(self, action_id: str) -> QMenu | None:
+        """The drop-down of a split button, if it has one."""
+        return self._menus.get(action_id)
 
     def _build_page(self, panels) -> QWidget:
         page = QWidget()
@@ -169,6 +201,31 @@ class Ribbon(QWidget):
         return panel
 
     def _build_button(self, spec: ActionSpec) -> QToolButton:
+        action = self._make_action(spec)
+        action.setIconText(two_line_label(spec.text))  # buttons show iconText; menus keep text()
+        button = QToolButton()
+        button.setDefaultAction(action)
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        button.setAutoRaise(True)
+        if spec.menu:
+            menu = QMenu(button)
+            menu.addAction(action)
+            self._fill_menu(menu, spec.menu)
+            button.setMenu(menu)
+            button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+            self._menus[spec.id] = menu
+        return button
+
+    def _fill_menu(self, menu: QMenu, items: tuple) -> None:
+        for item in items:
+            if item is SEPARATOR:
+                menu.addSeparator()
+            elif isinstance(item, SubMenu):
+                self._fill_menu(menu.addMenu(item.text), item.items)
+            else:
+                menu.addAction(self._make_action(item))
+
+    def _make_action(self, spec: ActionSpec) -> QAction:
         icon = self.style().standardIcon(_ICONS.get(spec.id, QStyle.StandardPixmap.SP_FileIcon))
         action = QAction(icon, spec.text, self)
         action.setCheckable(spec.checkable)
@@ -180,8 +237,4 @@ class Ribbon(QWidget):
             action.setEnabled(False)
             action.setToolTip(LATER_STAGE_TIP)
         self.actions[spec.id] = action
-        button = QToolButton()
-        button.setDefaultAction(action)
-        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-        button.setAutoRaise(True)
-        return button
+        return action

@@ -1,8 +1,10 @@
 """The main window: ribbon, MDI area, trace window and status bar."""
 
 from datetime import datetime
+from typing import Callable
 
 from PySide6.QtCore import QRect, Qt
+from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QDockWidget,
     QLabel,
@@ -44,8 +46,20 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("BusLens - Untitled")
         self.resize(1200, 800)
         self.file_menu: QMenu = self.menuBar().addMenu("&File")
+        self.new_action = self.file_menu.addAction("&New Workspace")
+        self.new_action.setShortcut(QKeySequence.StandardKey.New)
+        self.open_action = self.file_menu.addAction("&Open Workspace...")
+        self.open_action.setShortcut(QKeySequence.StandardKey.Open)
+        self.save_action = self.file_menu.addAction("&Save Workspace")
+        self.save_action.setShortcut(QKeySequence.StandardKey.Save)
+        self.save_as_action = self.file_menu.addAction("Save Workspace &As...")
+        self.file_menu.addSeparator()
+        self._recent_end = self.file_menu.addSeparator()
+        self.recent_actions: list[QAction] = []
         self.exit_action = self.file_menu.addAction("E&xit")
         self.exit_action.triggered.connect(self.close)
+        # Asked before the window closes; returning False keeps it open.
+        self.close_guard: Callable[[], bool] | None = None
 
         self.ribbon = Ribbon()
         self.mdi = QMdiArea()
@@ -68,6 +82,22 @@ class MainWindow(QMainWindow):
         for label in (self.db_label, self.log_label, self.channels_label, self.bus_label):
             bar.addPermanentWidget(label)
         bar.showMessage("Ready")
+
+    def set_recent_files(self, paths: list[str], on_open: Callable[[str], None]) -> None:
+        for action in self.recent_actions:
+            self.file_menu.removeAction(action)
+        self.recent_actions = []
+        for i, path in enumerate(paths, 1):
+            action = QAction(f"&{i} {path}", self)
+            action.triggered.connect(lambda checked=False, p=path: on_open(p))
+            self.file_menu.insertAction(self._recent_end, action)
+            self.recent_actions.append(action)
+
+    def closeEvent(self, event) -> None:
+        if self.close_guard is not None and not self.close_guard():
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     # --- View > Windows ----------------------------------------------------
     def tile_vertically(self) -> None:

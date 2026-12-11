@@ -106,3 +106,22 @@ def test_unplug_goes_offline_and_closes_log(qtbot, tmp_path):
     assert any("Disconnected: CANable disconnected" in line for line in w.trace.lines())
     assert (tmp_path / "u.log").read_text().rstrip().endswith("***[STOP LOGGING SESSION]***")
     assert not w.ribbon.actions["can.connect"].isChecked() and w.bus_label.text() == "Bus: Offline"
+
+
+def test_ribbon_fits_a_laptop_screen(app):
+    # BUSMASTER fits its CAN tab by folding sub-commands into split-button menus.
+    assert app[0].ribbon.minimumSizeHint().width() <= 1280
+
+
+def menu_texts(menu):
+    return [a.text() for a in menu.actions() if not a.isSeparator()]
+
+
+def test_message_window_and_logging_menus_match_busmaster(app):
+    r = app[0].ribbon
+    assert menu_texts(r.menu_for("can.msgwnd.activate")) == [
+        "Message Window", "Enable Filters", "Configure", "Clear", "Time Mode", "Overwrite", "Interpret"]
+    time_menu = next(a.menu() for a in r.menu_for("can.msgwnd.activate").actions() if a.text() == "Time Mode")
+    assert menu_texts(time_menu) == ["System Time", "Absolute Time", "Relative Time"]
+    assert menu_texts(r.menu_for("can.log.activate")) == ["Logging", "Enable Filters", "Configure"]
+    assert r.menu_for("can.connect") is None

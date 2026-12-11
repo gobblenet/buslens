@@ -5,7 +5,7 @@ import queue
 from datetime import datetime
 from typing import Callable
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QByteArray, QObject, QTimer, Signal
 from PySide6.QtGui import QActionGroup, QCursor
 from PySide6.QtWidgets import QDialog, QFileDialog, QMenu, QMessageBox
 
@@ -23,7 +23,15 @@ from buslens.ui.filter_dialog import FilterConfigDialog
 from buslens.ui.log_dialog import LogConfigDialog, default_log_path
 from buslens.ui.main_window import MainWindow
 from buslens.ui.message_window import MessageWindow, MsgWndConfigDialog
-from buslens.workspace import Workspace
+from buslens.workspace import (
+    MAX_RECENT,
+    Workspace,
+    load_app_settings,
+    load_workspace,
+    save_app_settings,
+    workspace_snapshot,
+)
+from buslens.workspace import save_workspace as write_workspace_file
 
 DRAIN_INTERVAL_MS = 50
 DRIVER_CHOICES = [("simulation", "Simulation"), ("canable", "CANable")]
@@ -54,6 +62,8 @@ class AppController(QObject):
         self.workspace_path = workspace_path
         self.current_device: DeviceInfo | None = None
         self._now = now
+        self._saved: str | None = None  # snapshot of the workspace as last opened or saved
+        self._app_settings = load_app_settings()
         self._queue: queue.SimpleQueue = queue.SimpleQueue()
         self._reader: BusReader | None = None
         self._driver: Driver | None = None
@@ -73,17 +83,63 @@ class AppController(QObject):
         self._wire_actions()
         self._apply_view_settings()
         self._load_databases(list(workspace.databases))
+        self._wire_file_menu()
+        self._refresh_recent()
+        self._mark_saved()
 
     # --- public API ---------------------------------------------------------
     @property
     def is_connected(self) -> bool:
         return self._reader is not None
 
+    @property
+    def modified(self) -> bool:
+        return self._saved is not None and workspace_snapshot(self.workspace) != self._saved
+
     def select_driver(self, name: str, device: DeviceInfo | None = None) -> None:
         self.workspace.driver = name
         self.current_device = device
         if device is not None:
             self.workspace.device_serial = device.serial_number
+        self._update_title()
+
+    # --- workspace files -----------------------------------------------------------
+    def new_workspace(self) -> None:
+        self.disconnect()
+        self._use_workspace(Workspace(), None)
+        self.window.trace.append("New workspace")
+        self._mark_saved()
+
+    def open_workspace(self, path: str) -> None:
+        ws, warnings = load_workspace(path)
+        self.disconnect()
+        self._use_workspace(ws, path)
+        self._restore_geometry(ws.geometry)
+        for warning in warnings:
+            self.window.trace.append(warning)
+        self.window.trace.append(f"Opened workspace {os.path.basename(path)}")
+        self._remember_workspace(path)
+        self._mark_saved()
+
+    def save_workspace(self, path: str | None = None) -> bool:
+        path = path or self.workspace_path
+        if not path:
+            return self._save_as()
+        ws = self.workspace
+        ws.geometry = {"window": bytes(self.window.saveGeometry().toBase64()).decode("ascii"),
+                       "state": bytes(self.window.saveState().toBase64()).decode("ascii")}
+        try:
+            write_workspace_file(ws, path)
+        except OSError as e:
+            message = f"Couldn't save workspace {os.path.basename(path)}: {e.strerror or e}"
+            self.window.trace.append(message)
+            QMessageBox.warning(self.window, "Save Workspace", message)
+            return False
+        self.workspace_path = path
+        self.window.trace.append(f"Saved workspace {os.path.basename(path)}")
+        self._remember_workspace(path)
+        self._mark_saved()
+        return True
 
     def connect(self) -> bool:
         if self.is_connected:
@@ -181,6 +237,7 @@ class AppController(QObject):
                 self.window.trace.append(f"Channel 1: {format_bitrate(ws.bitrate)}, {mode}")
         finally:
             dialog.deleteLater()
+        self._update_title()
 
     def drain(self) -> None:
         batch: list[CanFrame | BusErrorEvent] = []
@@ -235,6 +292,7 @@ class AppController(QObject):
         a = self.window.ribbon.actions
         a["can.msgwnd.enable_filters"].setChecked(ws.display_filters.enabled)
         a["can.log.enable_filters"].setChecked(ws.log.filters.enabled)
+        self._update_title()
 
     # --- logging ---------------------------------------------------------------------
     def set_logging(self, enabled: bool) -> None:
@@ -243,6 +301,7 @@ class AppController(QObject):
             ws.log.path = default_log_path()
         ws.logging_enabled = enabled
         self._sync_logging_ui()
+        self._update_title()
         if not self.is_connected:
             return
         if enabled and self._log_writer is None:
@@ -269,7 +328,24 @@ class AppController(QObject):
                 return device
         if self.workspace.driver == "simulation" and devices:
             return devices[0]
+        if self.workspace.driver == "canable":
+            return self._ask_for_device(devices)
         return None
+
+    def _ask_for_device(self, devices: list[DeviceInfo]) -> DeviceInfo | None:
+        """The saved CANable isn't plugged in: let the user pick another."""
+        if not devices:
+            self.window.trace.append("No CANable found")
+            return None
+        dialog = DeviceDialog(devices, self.window)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted or dialog.selected() is None:
+                return None
+            device = dialog.selected()
+        finally:
+            dialog.deleteLater()
+        self.select_driver("canable", device)
+        return device
 
     def _on_bus_error(self, event: BusErrorEvent) -> None:
         self.window.bus_label.setText(
@@ -351,6 +427,7 @@ class AppController(QObject):
     def _logging_turned_off(self) -> None:
         self.workspace.logging_enabled = False
         self._sync_logging_ui()
+        self._update_title()
 
     def _sync_logging_ui(self) -> None:
         on = self.workspace.logging_enabled
@@ -385,6 +462,105 @@ class AppController(QObject):
         names = ", ".join(os.path.basename(p) for p in paths)
         self.window.db_label.setText(f"DB: {names}" if names else "DB: none")
         self.message_window.model.refresh()
+        self._update_title()
+
+    # --- workspace internals -------------------------------------------------------
+    def _use_workspace(self, ws: Workspace, path: str | None) -> None:
+        self.workspace = ws
+        self.workspace_path = path
+        self.current_device = None
+        self._apply_view_settings()
+        self._load_databases(list(ws.databases))
+
+    def _mark_saved(self) -> None:
+        self._saved = workspace_snapshot(self.workspace)
+        self._update_title()
+
+    def _update_title(self) -> None:
+        name = os.path.basename(self.workspace_path) if self.workspace_path else "Untitled"
+        self.window.setWindowTitle(f"BusLens - {name}{'*' if self.modified else ''}")
+
+    def _restore_geometry(self, geometry: dict[str, str]) -> None:
+        try:
+            if "window" in geometry:
+                self.window.restoreGeometry(QByteArray.fromBase64(geometry["window"].encode("ascii")))
+            if "state" in geometry:
+                self.window.restoreState(QByteArray.fromBase64(geometry["state"].encode("ascii")))
+        except UnicodeEncodeError:
+            self.window.trace.append("The workspace's window layout was invalid; ignored")
+
+    def _remember_workspace(self, path: str) -> None:
+        s = self._app_settings
+        path = os.path.abspath(path)
+        s.last_workspace = path
+        s.recent = ([path] + [p for p in s.recent if p != path])[:MAX_RECENT]
+        try:
+            save_app_settings(s)
+        except OSError as e:
+            self.window.trace.append(f"Couldn't save BusLens settings: {e.strerror or e}")
+        self._refresh_recent()
+
+    def _refresh_recent(self) -> None:
+        self.window.set_recent_files(self._app_settings.recent, self._open_recent)
+
+    def _confirm_discard(self) -> bool:
+        """True when it's fine to drop the current workspace (saved, or the user said so)."""
+        if not self.modified:
+            return True
+        buttons = (QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                   | QMessageBox.StandardButton.Cancel)
+        answer = QMessageBox.question(self.window, "BusLens", "Save changes to the workspace?", buttons,
+                                      QMessageBox.StandardButton.Yes)
+        if answer == QMessageBox.StandardButton.Yes:
+            return self.save_workspace()
+        return answer == QMessageBox.StandardButton.No
+
+    def _close_guard(self) -> bool:
+        if not self._confirm_discard():
+            return False
+        self.disconnect()
+        return True
+
+    def _wire_file_menu(self) -> None:
+        w = self.window
+        w.new_action.triggered.connect(lambda checked=False: self._file_new())
+        w.open_action.triggered.connect(lambda checked=False: self._file_open())
+        w.save_action.triggered.connect(lambda checked=False: self.save_workspace())
+        w.save_as_action.triggered.connect(lambda checked=False: self._save_as())
+        w.close_guard = self._close_guard
+
+    def _file_new(self) -> None:
+        if self._confirm_discard():
+            self.new_workspace()
+
+    def _file_open(self) -> None:
+        if not self._confirm_discard():
+            return
+        start = os.path.dirname(self.workspace_path) if self.workspace_path else ""
+        path, _ = QFileDialog.getOpenFileName(self.window, "Open Workspace", start,
+                                              "BusLens workspace (*.json);;All files (*)")
+        if path:
+            self.open_workspace(os.path.normpath(path))
+
+    def _open_recent(self, path: str) -> None:
+        if not self._confirm_discard():
+            return
+        if not os.path.exists(path):
+            QMessageBox.warning(self.window, "Open Workspace", f"{path} no longer exists.")
+            self._app_settings.recent = [p for p in self._app_settings.recent if p != path]
+            try:
+                save_app_settings(self._app_settings)
+            except OSError:
+                pass
+            self._refresh_recent()
+            return
+        self.open_workspace(path)
+
+    def _save_as(self) -> bool:
+        start = self.workspace_path or "BusLens.json"
+        path, _ = QFileDialog.getSaveFileName(self.window, "Save Workspace As", start,
+                                              "BusLens workspace (*.json)")
+        return self.save_workspace(os.path.normpath(path)) if path else False
 
     def _associate_clicked(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(self.window, "Associate Database", "",
@@ -476,6 +652,8 @@ class AppController(QObject):
         a["can.log.activate"].triggered.connect(self.set_logging)
         a["can.log.configure"].triggered.connect(lambda checked=False: self._configure_logging())
         a["can.log.enable_filters"].triggered.connect(self._enable_log_filters)
+        for action in a.values():  # after the handlers above: refresh the title's '*'
+            action.triggered.connect(lambda checked=False: self._update_title())
 
     def _apply_view_settings(self) -> None:
         a = self.window.ribbon.actions
