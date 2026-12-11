@@ -27,6 +27,6 @@ buslens = ["resources/*"]
 
 [tool.pytest.ini_options]
 qt_api = "pyside6"
-markers = ["hardware: needs the real CANable on COM21"]
+markers = ["hardware: needs a real CANable 2.5 plugged in"]
 addopts = "-m 'not hardware'"
 testpaths = ["tests"]
