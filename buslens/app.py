@@ -5,17 +5,22 @@ from datetime import datetime
 from typing import Callable
 
 from PySide6.QtCore import QObject, QTimer, Signal
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtGui import QActionGroup, QCursor
+from PySide6.QtWidgets import QDialog, QMenu, QMessageBox
 
 from buslens.bus.driver import Driver, DriverError, format_bitrate
 from buslens.bus.frame import BusErrorEvent, BusState, CanFrame, DeviceInfo
 from buslens.bus.reader import BusReader, ReaderStopped, TraceNote
 from buslens.logfile.format import LogHeaderInfo
 from buslens.logfile.writer import LogError, LogWriter
+from buslens.ui.connect_dialogs import ChannelConfigDialog, DeviceDialog
 from buslens.ui.main_window import MainWindow
 from buslens.workspace import Workspace
 
 DRAIN_INTERVAL_MS = 50
+DRIVER_CHOICES = [("simulation", "Simulation"), ("canable", "CANable")]
+NO_CANABLE_FOUND = "No CANable found. Plug it in and try again."
+NO_CANABLE_SELECTED = "No CANable selected. Choose one under Driver Selection first."
 BUS_STATE_LABELS = {
     BusState.ACTIVE: "Active",
     BusState.WARNING: "Warning",
@@ -46,6 +51,7 @@ class AppController(QObject):
         self._timer.setInterval(DRAIN_INTERVAL_MS)
         self._timer.timeout.connect(self.drain)
         self._log_failed.connect(self._on_log_failed)
+        self.driver_menu = self._build_driver_menu()
         self._wire_actions()
         self._apply_view_settings()
 
@@ -67,7 +73,7 @@ class AppController(QObject):
         driver = self.drivers.get(self.workspace.driver)
         device = self._resolve_device(driver) if driver is not None else None
         if driver is None or device is None:
-            self.window.trace.append("No CANable selected" if self.workspace.driver == "canable"
+            self.window.trace.append(NO_CANABLE_SELECTED if self.workspace.driver == "canable"
                                      else f"No device for driver '{self.workspace.driver}'")
             action.setChecked(False)
             return False
@@ -89,6 +95,7 @@ class AppController(QObject):
         self._reader.start()
         self._timer.start()
         action.setChecked(True)
+        self._set_hardware_actions_enabled(False)
         self.window.bus_label.setText("Bus: Online")
         mode = "listen-only" if ws.listen_only else "normal mode"
         self.window.trace.append(f"Connected to {driver.description} at {format_bitrate(ws.bitrate)}, {mode}")
@@ -104,6 +111,56 @@ class AppController(QObject):
         self.drain()
         self._set_offline()
         self.window.trace.append("Disconnected")
+
+    def open_driver_selection(self, name: str) -> None:
+        driver = self.drivers.get(name)
+        if driver is None or self.is_connected:
+            return
+        if name == "canable":
+            devices = driver.list_devices()
+            if not devices:
+                self.window.trace.append("No CANable found")
+                QMessageBox.information(self.window, "Driver Selection", NO_CANABLE_FOUND)
+                return
+            dialog = DeviceDialog(devices, self.window)
+            try:
+                if dialog.exec() != QDialog.DialogCode.Accepted or dialog.selected() is None:
+                    return
+                device = dialog.selected()
+            finally:
+                dialog.deleteLater()
+            self.select_driver(name, device)
+            self.window.trace.append(f"Driver selected: CANable on {device.port} ({device.firmware})")
+        else:
+            devices = driver.list_devices()
+            self.select_driver(name, devices[0] if devices else None)
+            self.window.trace.append(f"Driver selected: {dict(DRIVER_CHOICES).get(name, name)}")
+        self._sync_driver_menu()
+
+    def open_channel_config(self) -> None:
+        driver = self.drivers.get(self.workspace.driver)
+        device = self._resolve_device(driver) if driver is not None else None
+        if driver is None or device is None:
+            message = NO_CANABLE_SELECTED if self.workspace.driver == "canable" \
+                else f"No device for driver '{self.workspace.driver}'"
+            self.window.trace.append(message)
+            QMessageBox.information(self.window, "Channel Configuration", message)
+            return
+        ws = self.workspace
+        dialog = ChannelConfigDialog(driver, device, ws.bitrate, ws.listen_only,
+                                     connected=self.is_connected, parent=self.window)
+        dialog.detect_finished.connect(
+            lambda rate: self.window.trace.append(f"Bitrate finder: {dialog.detect_summary()}"))
+        try:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            if accepted and not self.is_connected:
+                ws.bitrate = dialog.bitrate()
+                ws.listen_only = dialog.listen_only()
+                self.current_device = device
+                mode = "listen-only" if ws.listen_only else "normal mode"
+                self.window.trace.append(f"Channel 1: {format_bitrate(ws.bitrate)}, {mode}")
+        finally:
+            dialog.deleteLater()
 
     def drain(self) -> None:
         batch: list[CanFrame | BusErrorEvent] = []
@@ -166,6 +223,34 @@ class AppController(QObject):
         self._bus_state = None
         self.window.bus_label.setText("Bus: Offline")
         self.window.ribbon.actions["can.connect"].setChecked(False)
+        self._set_hardware_actions_enabled(True)
+
+    def _set_hardware_actions_enabled(self, enabled: bool) -> None:
+        # As in BUSMASTER: no driver or channel changes while connected.
+        for key in ("can.driver_selection", "can.channel_config"):
+            self.window.ribbon.actions[key].setEnabled(enabled)
+
+    def _build_driver_menu(self) -> QMenu:
+        menu = QMenu(self.window)
+        group = QActionGroup(menu)
+        group.setExclusive(True)
+        for name, label in DRIVER_CHOICES:
+            item = menu.addAction(label)
+            item.setCheckable(True)
+            item.setData(name)
+            group.addAction(item)
+            item.triggered.connect(lambda checked=False, n=name: self.open_driver_selection(n))
+        self._driver_menu_group = group
+        menu.aboutToShow.connect(self._sync_driver_menu)
+        return menu
+
+    def _sync_driver_menu(self) -> None:
+        for item in self.driver_menu.actions():
+            item.setChecked(item.data() == self.workspace.driver)
+
+    def _show_driver_menu(self) -> None:
+        self._sync_driver_menu()
+        self.driver_menu.exec(QCursor.pos())
 
     def _start_logging(self) -> None:
         ws = self.workspace
@@ -200,6 +285,8 @@ class AppController(QObject):
     def _wire_actions(self) -> None:
         a = self.window.ribbon.actions
         a["can.connect"].triggered.connect(lambda checked: self.connect() if checked else self.disconnect())
+        a["can.driver_selection"].triggered.connect(lambda checked=False: self._show_driver_menu())
+        a["can.channel_config"].triggered.connect(lambda checked=False: self.open_channel_config())
         a["view.trace"].triggered.connect(self._set_trace_visible)
         a["view.status"].triggered.connect(self._set_status_visible)
         a["view.hex"].triggered.connect(self._set_hex_mode)
@@ -217,6 +304,7 @@ class AppController(QObject):
         a["view.status"].setChecked(ws.show_status)
         self.window.statusBar().setVisible(ws.show_status)
         a["view.hex"].setChecked(ws.hex_mode)
+        self._sync_driver_menu()
 
     def _set_trace_visible(self, visible: bool) -> None:
         self.workspace.show_trace = visible
