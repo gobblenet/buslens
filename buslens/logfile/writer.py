@@ -68,6 +68,10 @@ class LogWriter:
     def submit(self, frame: CanFrame) -> None:
         self._queue.put(frame)
 
+    def set_library(self, library: list[NamedFilter]) -> None:
+        """Use new filter definitions for frames from now on (one attribute swap: thread-safe)."""
+        self._library = list(library)
+
     def stop(self) -> None:
         if self._thread is None:
             return

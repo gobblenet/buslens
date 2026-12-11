@@ -1,20 +1,28 @@
 """AppController: the state and behaviour behind the main window."""
 
+import os
 import queue
 from datetime import datetime
 from typing import Callable
 
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtGui import QActionGroup, QCursor
-from PySide6.QtWidgets import QDialog, QMenu, QMessageBox
+from PySide6.QtWidgets import QDialog, QFileDialog, QMenu, QMessageBox
 
 from buslens.bus.driver import Driver, DriverError, format_bitrate
 from buslens.bus.frame import BusErrorEvent, BusState, CanFrame, DeviceInfo
 from buslens.bus.reader import BusReader, ReaderStopped, TraceNote
+from buslens.db.database import Database, DatabaseError
+from buslens.filters.model import AppliedFilters, NamedFilter, is_blocked
 from buslens.logfile.format import LogHeaderInfo
 from buslens.logfile.writer import LogError, LogWriter
+from buslens.timefmt import TimeMode
 from buslens.ui.connect_dialogs import ChannelConfigDialog, DeviceDialog
+from buslens.ui.database_dialog import DissociateDialog
+from buslens.ui.filter_dialog import FilterConfigDialog
+from buslens.ui.log_dialog import LogConfigDialog, default_log_path
 from buslens.ui.main_window import MainWindow
+from buslens.ui.message_window import MessageWindow, MsgWndConfigDialog
 from buslens.workspace import Workspace
 
 DRAIN_INTERVAL_MS = 50
@@ -26,6 +34,11 @@ BUS_STATE_LABELS = {
     BusState.WARNING: "Warning",
     BusState.PASSIVE: "Passive",
     BusState.BUS_OFF: "Bus Off",
+}
+TIME_ACTIONS = {
+    TimeMode.SYSTEM: "can.msgwnd.time_system",
+    TimeMode.ABSOLUTE: "can.msgwnd.time_absolute",
+    TimeMode.RELATIVE: "can.msgwnd.time_relative",
 }
 
 
@@ -51,9 +64,15 @@ class AppController(QObject):
         self._timer.setInterval(DRAIN_INTERVAL_MS)
         self._timer.timeout.connect(self.drain)
         self._log_failed.connect(self._on_log_failed)
+        self.database = Database()
+        self.message_window = MessageWindow(self.database, workspace.msgwnd, lambda: self.workspace.hex_mode,
+                                            lambda: self._start_wall)
+        self.window.mdi.addSubWindow(self.message_window)
+        self.message_window.show()
         self.driver_menu = self._build_driver_menu()
         self._wire_actions()
         self._apply_view_settings()
+        self._load_databases(list(workspace.databases))
 
     # --- public API ---------------------------------------------------------
     @property
@@ -88,6 +107,7 @@ class AppController(QObject):
         self._driver = driver
         self.current_device = device
         self._start_wall = self._now()
+        self.message_window.clear()  # times restart at 0 on each connect
         self._bus_state = None
         self._reader = BusReader(driver, self._queue)
         if ws.logging_enabled:
@@ -184,12 +204,60 @@ class AppController(QObject):
         if batch:
             self._display_items(batch)
 
-    # --- hooks for the measurement windows (Task 14) ----------------------
-    def _display_items(self, items: list[CanFrame | BusErrorEvent]) -> None:
-        pass
+    def show_message_window(self) -> None:
+        self.message_window.show()
+        self.message_window.showNormal()
+        self.window.mdi.setActiveSubWindow(self.message_window)
 
-    def _database_paths(self) -> list[str]:
-        return list(self.workspace.databases)
+    # --- databases -------------------------------------------------------------
+    def associate_databases(self, paths: list[str]) -> None:
+        for error in self._associate(paths):
+            QMessageBox.warning(self.window, "Associate Database", error)
+
+    def dissociate_databases(self, paths: list[str]) -> None:
+        for path in paths:
+            if path in self.database.paths:
+                self.database.dissociate(path)
+                self.window.trace.append(f"Dissociated {os.path.basename(path)}")
+        self._databases_changed()
+
+    # --- filters -------------------------------------------------------------------
+    def apply_filters(self, library: list[NamedFilter], display: AppliedFilters, log: AppliedFilters) -> None:
+        """Replace the filter definitions and which ones each window applies (takes effect at once)."""
+        ws = self.workspace
+        ws.filters = list(library)
+        # Mutate the applied lists in place: a running LogWriter holds ws.log and reads its filters live.
+        for target, source in ((ws.display_filters, display), (ws.log.filters, log)):
+            target.filter_names = list(source.filter_names)
+            target.enabled = source.enabled
+        if self._log_writer is not None:
+            self._log_writer.set_library(ws.filters)
+        a = self.window.ribbon.actions
+        a["can.msgwnd.enable_filters"].setChecked(ws.display_filters.enabled)
+        a["can.log.enable_filters"].setChecked(ws.log.filters.enabled)
+
+    # --- logging ---------------------------------------------------------------------
+    def set_logging(self, enabled: bool) -> None:
+        ws = self.workspace
+        if enabled and not ws.log.path:
+            ws.log.path = default_log_path()
+        ws.logging_enabled = enabled
+        self._sync_logging_ui()
+        if not self.is_connected:
+            return
+        if enabled and self._log_writer is None:
+            self._start_logging()
+        elif not enabled:
+            self._stop_logging()
+
+    # --- measurement display ------------------------------------------------------
+    def _display_items(self, items: list[CanFrame | BusErrorEvent]) -> None:
+        ws = self.workspace
+        if ws.display_filters.enabled:
+            items = [i for i in items
+                     if not (isinstance(i, CanFrame) and is_blocked(i, ws.display_filters, ws.filters))]
+        if items:
+            self.message_window.add_items(items)
 
     # --- internals -----------------------------------------------------------
     def _resolve_device(self, driver: Driver) -> DeviceInfo | None:
@@ -255,7 +323,7 @@ class AppController(QObject):
     def _start_logging(self) -> None:
         ws = self.workspace
         header = LogHeaderInfo(ws.log.hex_mode, ws.log.time_mode,
-                               [(1, self._driver.description, ws.bitrate)], self._database_paths())
+                               [(1, self._driver.description, ws.bitrate)], self.database.paths)
         writer = LogWriter(ws.log, header, self._start_wall, ws.filters, self._log_failed.emit, now=self._now)
         try:
             writer.start()
@@ -266,6 +334,7 @@ class AppController(QObject):
         self._log_writer = writer
         if self._reader is not None:
             self._reader.set_log_sink(writer.submit)
+        self.window.trace.append(f"Logging to {ws.log.path}")
 
     def _stop_logging(self) -> None:
         writer, self._log_writer = self._log_writer, None
@@ -281,6 +350,104 @@ class AppController(QObject):
 
     def _logging_turned_off(self) -> None:
         self.workspace.logging_enabled = False
+        self._sync_logging_ui()
+
+    def _sync_logging_ui(self) -> None:
+        on = self.workspace.logging_enabled
+        self.window.ribbon.actions["can.log.activate"].setChecked(on)
+        self.window.log_label.setText("Log: on" if on else "Log: off")
+
+    def _associate(self, paths: list[str]) -> list[str]:
+        """Associate each file; conflicts and errors go to the trace. Returns the load errors."""
+        errors = []
+        for path in paths:
+            try:
+                warnings = self.database.associate(path)
+            except DatabaseError as e:
+                errors.append(str(e))
+                self.window.trace.append(str(e))
+                continue
+            self.window.trace.append(f"Associated {os.path.basename(path)}")
+            for warning in warnings:
+                self.window.trace.append(warning)
+        self._databases_changed()
+        return errors
+
+    def _load_databases(self, paths: list[str]) -> None:
+        """Replace the associated databases without dialogs (workspace load): failures go to the trace."""
+        for path in self.database.paths:
+            self.database.dissociate(path)
+        self._associate(paths)
+
+    def _databases_changed(self) -> None:
+        paths = self.database.paths
+        self.workspace.databases = list(paths)
+        names = ", ".join(os.path.basename(p) for p in paths)
+        self.window.db_label.setText(f"DB: {names}" if names else "DB: none")
+        self.message_window.model.refresh()
+
+    def _associate_clicked(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(self.window, "Associate Database", "",
+                                                "DBC files (*.dbc);;All files (*)")
+        if paths:
+            self.associate_databases([os.path.normpath(p) for p in paths])
+
+    def _dissociate_clicked(self) -> None:
+        if not self.database.paths:
+            QMessageBox.information(self.window, "Dissociate Database", "No databases are associated.")
+            return
+        dialog = DissociateDialog(self.database.paths, self.window)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.dissociate_databases(dialog.selected_paths())
+        finally:
+            dialog.deleteLater()
+
+    def _configure_msgwnd(self) -> None:
+        dialog = MsgWndConfigDialog(self.workspace.msgwnd, self.window)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.workspace.msgwnd = dialog.result_settings()
+                self.message_window.set_settings(self.workspace.msgwnd)
+        finally:
+            dialog.deleteLater()
+
+    def _configure_filters(self) -> None:
+        ws = self.workspace
+        dialog = FilterConfigDialog(ws.filters, ws.display_filters, ws.log.filters, self.database, self.window)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.apply_filters(*dialog.result_filters())
+        finally:
+            dialog.deleteLater()
+
+    def _configure_logging(self) -> None:
+        dialog = LogConfigDialog(self.workspace.log, self.window)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.workspace.log = dialog.result_config()
+                if self._log_writer is not None:
+                    self.window.trace.append("New logging settings take effect the next time logging starts.")
+        finally:
+            dialog.deleteLater()
+
+    def _set_time_mode(self, mode: TimeMode) -> None:
+        self.workspace.msgwnd.time_mode = mode
+        self.message_window.model.refresh_cells()
+
+    def _set_overwrite(self, overwrite: bool) -> None:
+        self.workspace.msgwnd.overwrite = overwrite
+        self.message_window.set_overwrite(overwrite)
+
+    def _set_interpret(self, interpret: bool) -> None:
+        self.workspace.msgwnd.interpret = interpret
+        self.message_window.model.refresh()
+
+    def _enable_display_filters(self, enabled: bool) -> None:
+        self.workspace.display_filters.enabled = enabled
+
+    def _enable_log_filters(self, enabled: bool) -> None:
+        self.workspace.log.filters.enabled = enabled
 
     def _wire_actions(self) -> None:
         a = self.window.ribbon.actions
@@ -295,6 +462,20 @@ class AppController(QObject):
         a["view.tile_h"].triggered.connect(self.window.tile_horizontally)
         a["view.arrange"].triggered.connect(self.window.arrange_icons)
         a["help.about"].triggered.connect(self._about)
+        a["can.db.associate"].triggered.connect(lambda checked=False: self._associate_clicked())
+        a["can.db.dissociate"].triggered.connect(lambda checked=False: self._dissociate_clicked())
+        a["can.msgwnd.activate"].triggered.connect(lambda checked=False: self.show_message_window())
+        a["can.msgwnd.configure"].triggered.connect(lambda checked=False: self._configure_msgwnd())
+        a["can.msgwnd.clear"].triggered.connect(lambda checked=False: self.message_window.clear())
+        for mode, key in TIME_ACTIONS.items():
+            a[key].triggered.connect(lambda checked=False, m=mode: self._set_time_mode(m))
+        a["can.msgwnd.overwrite"].triggered.connect(self._set_overwrite)
+        a["can.msgwnd.interpret"].triggered.connect(self._set_interpret)
+        a["can.filters.configure"].triggered.connect(lambda checked=False: self._configure_filters())
+        a["can.msgwnd.enable_filters"].triggered.connect(self._enable_display_filters)
+        a["can.log.activate"].triggered.connect(self.set_logging)
+        a["can.log.configure"].triggered.connect(lambda checked=False: self._configure_logging())
+        a["can.log.enable_filters"].triggered.connect(self._enable_log_filters)
 
     def _apply_view_settings(self) -> None:
         a = self.window.ribbon.actions
@@ -305,6 +486,14 @@ class AppController(QObject):
         self.window.statusBar().setVisible(ws.show_status)
         a["view.hex"].setChecked(ws.hex_mode)
         self._sync_driver_menu()
+        m = ws.msgwnd
+        a[TIME_ACTIONS[m.time_mode]].setChecked(True)
+        a["can.msgwnd.overwrite"].setChecked(m.overwrite)
+        a["can.msgwnd.interpret"].setChecked(m.interpret)
+        a["can.msgwnd.enable_filters"].setChecked(ws.display_filters.enabled)
+        a["can.log.enable_filters"].setChecked(ws.log.filters.enabled)
+        self._sync_logging_ui()
+        self.message_window.set_settings(m)
 
     def _set_trace_visible(self, visible: bool) -> None:
         self.workspace.show_trace = visible
@@ -316,6 +505,7 @@ class AppController(QObject):
 
     def _set_hex_mode(self, hex_mode: bool) -> None:
         self.workspace.hex_mode = hex_mode
+        self.message_window.model.refresh_cells()
 
     def _about(self) -> None:
         QMessageBox.about(self.window, "About BusLens", "BusLens (stage 1) - a BUSMASTER-style CAN monitor.")
